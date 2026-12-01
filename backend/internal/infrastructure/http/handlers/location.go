@@ -1,34 +1,52 @@
 package handlers
 
 import (
+	"crypto/ed25519"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/lucas/radio-px-backend/internal/domain/location"
+	"github.com/lucas/radio-px-backend/internal/domain/orbit"
 	"github.com/lucas/radio-px-backend/internal/infrastructure/http/middleware"
 )
 
 type LocationHandler struct {
 	locations location.Repository
+	orbits    orbit.Repository
+	orbitKey  ed25519.PublicKey
 }
 
-func NewLocationHandler(locations location.Repository) *LocationHandler {
-	return &LocationHandler{locations: locations}
+func NewLocationHandler(locations location.Repository, orbits orbit.Repository, orbitKey ed25519.PublicKey) *LocationHandler {
+	return &LocationHandler{locations: locations, orbits: orbits, orbitKey: orbitKey}
 }
 
 type reportLocationRequest struct {
-	Lat float64 `json:"lat"`
-	Lng float64 `json:"lng"`
+	// ID gerado pelo app para o encontro. Torna o envio idempotente: o app
+	// reenvia o que ficou na fila sem saber se a resposta anterior se perdeu.
+	ID *uuid.UUID `json:"id"`
+	// Signal são os 84 bytes assinados que o Orbit transmitiu, em base64.
+	Signal []byte `json:"signal"`
+	RSSI   *int   `json:"rssi"`
+	// At é a hora do celular ao ouvir o sinal (RFC 3339). Aceita, mas ignorada:
+	// vale a hora assinada pelo Orbit.
+	At *time.Time `json:"at"`
 }
 
-// Report persiste a posição atual do usuário. É chamado pelo beacon Android
-// mesmo quando o usuário está fora de um canal, por isso o channel_id fica nil.
+// Report persiste o sinal de um Orbit repassado pelo app. Posição e hora vêm
+// do sinal; a assinatura é conferida aqui mesmo que o app já tenha conferido.
+// Um Orbit novo é criado sozinho; um desativado no painel é recusado. Reenviar
+// o mesmo id responde 204 sem gravar de novo.
 func (h *LocationHandler) Report(w http.ResponseWriter, r *http.Request) {
 	u, ok := middleware.UserFromContext(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if len(h.orbitKey) == 0 {
+		writeError(w, http.StatusServiceUnavailable, "Servidor sem a chave dos Orbits (ORBIT_PUBLIC_KEY).")
 		return
 	}
 
@@ -37,10 +55,43 @@ func (h *LocationHandler) Report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	loc, err := location.New(u.ID, nil, req.Lat, req.Lng)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid location")
+	signal, err := orbit.OpenSignal(req.Signal, h.orbitKey)
+	if errors.Is(err, orbit.ErrInvalidSignal) {
+		writeError(w, http.StatusBadRequest, "Sinal de Orbit inválido.")
 		return
+	}
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "Assinatura do Orbit inválida.")
+		return
+	}
+
+	err = location.ValidateEncounter(signal, req.RSSI)
+	if errors.Is(err, location.ErrInvalidTime) {
+		writeError(w, http.StatusBadRequest, "Hora do sinal fora do limite.")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Localização inválida.")
+		return
+	}
+
+	o, err := h.orbits.Ensure(r.Context(), signal.Identifier())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	if !o.Active {
+		writeError(w, http.StatusUnprocessableEntity, "Orbit desativado no painel.")
+		return
+	}
+
+	loc, err := location.NewEncounter(u.ID, signal, o, req.RSSI)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Sinal de Orbit inválido.")
+		return
+	}
+	if req.ID != nil {
+		loc.ID = *req.ID
 	}
 
 	if err := h.locations.Save(r.Context(), loc); err != nil {
@@ -56,7 +107,25 @@ type locationReportResponse struct {
 	Username   string    `json:"username"`
 	Lat        float64   `json:"lat"`
 	Lng        float64   `json:"lng"`
+	OrbitName  *string   `json:"orbitName,omitempty"`
+	RSSI       *int      `json:"rssi,omitempty"`
 	ReportedAt time.Time `json:"reportedAt"`
+}
+
+func toReportResponses(reports []location.Report) []locationReportResponse {
+	out := make([]locationReportResponse, 0, len(reports))
+	for _, rep := range reports {
+		out = append(out, locationReportResponse{
+			UserID:     rep.UserID,
+			Username:   rep.Username,
+			Lat:        rep.Latitude,
+			Lng:        rep.Longitude,
+			OrbitName:  rep.OrbitName,
+			RSSI:       rep.RSSI,
+			ReportedAt: rep.ReportedAt,
+		})
+	}
+	return out
 }
 
 // Latest devolve a última posição de cada usuário, para o mapa do admin.
@@ -67,17 +136,7 @@ func (h *LocationHandler) Latest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out := make([]locationReportResponse, 0, len(reports))
-	for _, rep := range reports {
-		out = append(out, locationReportResponse{
-			UserID:     rep.UserID,
-			Username:   rep.Username,
-			Lat:        rep.Latitude,
-			Lng:        rep.Longitude,
-			ReportedAt: rep.ReportedAt,
-		})
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, toReportResponses(reports))
 }
 
 // Log devolve o histórico detalhado dos reports de localização, mais recentes
@@ -113,15 +172,5 @@ func (h *LocationHandler) Log(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out := make([]locationReportResponse, 0, len(reports))
-	for _, rep := range reports {
-		out = append(out, locationReportResponse{
-			UserID:     rep.UserID,
-			Username:   rep.Username,
-			Lat:        rep.Latitude,
-			Lng:        rep.Longitude,
-			ReportedAt: rep.ReportedAt,
-		})
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, toReportResponses(reports))
 }

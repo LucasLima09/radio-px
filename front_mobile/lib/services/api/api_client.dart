@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../../models/auth_session.dart';
 import '../../models/channel.dart';
+import '../../models/orbit_encounter.dart';
 import '../../models/public_user.dart';
 import '../storage/session_store.dart';
 import 'api_exception.dart';
@@ -197,10 +198,18 @@ class ApiClient {
     return Channel.fromJson(data as Map<String, dynamic>);
   }
 
-  /// Reporta a posição atual. Chamado pelo beacon em segundo plano; a resposta
-  /// é 204, sem corpo.
-  Future<void> sendLocation(double lat, double lng) async {
-    await _authed('POST', '/api/v1/locations', {'lat': lat, 'lng': lng});
+  /// Chave pública que confere a assinatura dos Orbits e os nomes conhecidos.
+  Future<OrbitConfig> orbitConfig() async {
+    final data = await _authed('GET', '/api/v1/orbits');
+    return OrbitConfig.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Repassa à central o sinal assinado de um Orbit; posição e hora estão
+  /// dentro dele. Assinatura inválida ou Orbit desativado são recusados com
+  /// 422. A resposta é 204, sem corpo. Reenviar o mesmo encontro não duplica
+  /// no servidor.
+  Future<void> reportOrbitEncounter(OrbitEncounter encounter) async {
+    await _authed('POST', '/api/v1/locations', encounter.toJson());
   }
 
   static const _timeout = Duration(seconds: 15);

@@ -19,7 +19,23 @@ export interface LocationReport {
   username: string;
   lat: number;
   lng: number;
+  /** Orbit encontrado via Bluetooth que gerou o report (ausente nas posições antigas de GPS). */
+  orbitName?: string;
+  /** Intensidade do sinal Bluetooth no encontro, em dBm. */
+  rssi?: number;
   reportedAt: string;
+}
+
+/** Orbit descoberto: criado sozinho no primeiro sinal assinado válido. */
+export interface Orbit {
+  id: string;
+  name: string;
+  /** Id do dispositivo, vindo do sinal assinado. */
+  identifier: string;
+  active: boolean;
+  createdAt: string;
+  /** Última posição recebida (ausente se nenhum sinal chegou). */
+  last?: { lat: number; lng: number; at: string };
 }
 
 export interface AdminChannel {
